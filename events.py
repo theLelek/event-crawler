@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Find tech / security / AI events and get told about new ones. See README.md."""
+"""Finds tech events that match interests.md and tells you about new ones. See README.md."""
 import argparse
+import fcntl
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -22,14 +25,13 @@ from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "event-crawler"
-UNIT_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+UNIT_DIR = CONFIG_HOME / "systemd/user"
+KEY_FILE = CONFIG_HOME / "event-crawler/env"
 CONFS_TECH = "https://raw.githubusercontent.com/tech-conferences/conference-data/main/conferences"
 CONFS_TOPICS = {"security": "security", "data": "data", "general": "developer", "opensource": "open-source",
                 "python": "python", "golang": "golang", "java": "java", "javascript": "javascript",
                 "typescript": "typescript", "kotlin": "kotlin", "php": "php"}
-COUNTRY_ALIASES = {"czech republic": "czechia", "u.s.a.": "usa", "united states": "usa",
-                   "u.k.": "uk", "united kingdom": "uk", "the netherlands": "netherlands",
-                   "deutschland": "germany", "österreich": "austria", "schweiz": "switzerland"}
 FAILURES_BEFORE_ALERT = 3
 
 
@@ -58,18 +60,13 @@ def clean(text):
     return "".join(c for c in text if c.isprintable()).strip()
 
 
-def country_key(name):
-    name = clean(name).lower()
-    return COUNTRY_ALIASES.get(name, name)
-
-
 def make_event(name, url, start, end=None, city="", country="", tags=(), online=False,
-               source="", cfp=None, trusted=False):
+               source="", cfp=None):
     url = clean(url)
     return {"name": clean(name), "url": url if url.startswith(("https://", "http://")) else "",
             "start": start, "end": max(end or start, start), "city": clean(city),
             "country": clean(country), "tags": [clean(t).lower() for t in tags],
-            "online": bool(online), "source": source, "cfp": cfp, "trusted": trusted}
+            "online": bool(online), "source": source, "cfp": cfp}
 
 
 def iso_from_ms(ms):
@@ -151,19 +148,13 @@ def src_foss_events(cfg):
 
 
 def src_ctftime(cfg):
-    ctf, now = cfg.get("ctf", {}), int(time.time())
-    finish = now + ctf.get("days_ahead", 60) * 86400
+    now = int(time.time())
     out = []
-    for e in json.loads(fetch(f"https://ctftime.org/api/v1/events/?limit=200&start={now}&finish={finish}")):
+    for e in json.loads(fetch(f"https://ctftime.org/api/v1/events/?limit=200&start={now}&finish={now + 90 * 86400}")):
         onsite = e.get("onsite", False)
-        # Ratings only matter for the flood of online CTFs; on-site ones are rare and often unrated.
-        if not onsite and (not ctf.get("online", True) or (e.get("weight") or 0) < ctf.get("min_weight", 0)):
-            continue
-        location = e.get("location") or ""
-        # An on-site CTF still has to pass the country filter; an online one is always fine.
+        rating = f"ctftime rating {e.get('weight') or 0:.0f} of 100"
         out.append(make_event(e["title"], e.get("url") or e.get("ctftime_url"), e["start"][:10], e["finish"][:10],
-                              "" if not onsite else location, location.split(",")[-1] if onsite else "",
-                              ["ctf"], not onsite, "ctftime", trusted=not onsite))
+                              e.get("location") if onsite else "", "", ["ctf", rating], not onsite, "ctftime"))
     return out
 
 
@@ -184,7 +175,7 @@ def parse_ics(text, source):
         if "T" not in f.get("DTEND", "T") and end > start:
             end -= timedelta(days=1)  # all-day DTEND is exclusive
         out.append(make_event(f.get("SUMMARY"), f.get("URL"), start.isoformat(), end.isoformat(),
-                              f.get("LOCATION"), source=source, trusted=True))
+                              f.get("LOCATION"), source=source))
     return out
 
 
@@ -208,33 +199,10 @@ def parse_feed(text, source):
     return posts
 
 
-# ---------- filtering, merging, remembering ----------
+# ---------- merging, remembering ----------
 
 def has_word(word, text):
     return re.search(r"(?<!\w)" + re.escape(word.lower()) + r"(?!\w)", text) is not None
-
-
-def topics_of(event, cfg):
-    name = event["name"].lower()
-    text = " ".join([name, re.sub(r"\s+", "-", name)] + event["tags"])
-    return [t for t, words in cfg.get("topics", {}).items() if any(has_word(w, text) for w in words)]
-
-
-def wanted(event, cfg):
-    name = event["name"].lower()
-    if any(x.lower() in name for x in cfg.get("exclude", [])):
-        return False
-    if event["trusted"] or any(x.lower() in name for x in cfg.get("always", [])):
-        return True
-    if not event["topics"]:
-        return False
-    if event["online"] and cfg.get("online", True):
-        return True
-    countries = {country_key(c) for c in cfg.get("countries", [])}
-    place = country_key(event["country"])
-    if not countries:
-        return bool(place) and place != "online"
-    return place in countries
 
 
 def norm_name(event):
@@ -257,7 +225,7 @@ def keys_of(event):
 def merge(events):
     """The same conference is usually listed by several sources; keep one entry."""
     out, index = [], {}
-    for e in sorted(events, key=lambda e: (not e["trusted"], e["start"])):
+    for e in sorted(events, key=lambda e: e["start"]):
         ids = [k for k in (norm_name(e), norm_url(e)) if k]
         match = next((o for k in ids for o in index.get(k, [])
                       if abs((date.fromisoformat(o["start"]) - date.fromisoformat(e["start"])).days) <= 3), None)
@@ -265,7 +233,9 @@ def merge(events):
             for field in ("url", "city", "country", "cfp"):
                 match[field] = match[field] or e[field]
             match["online"] = match["online"] or e["online"]
-            match["trusted"] = match["trusted"] or e["trusted"]
+            for field in ("reason", "tickets"):  # set on events found by the AI
+                if e.get(field):
+                    match.setdefault(field, e[field])
             match["tags"] = sorted(set(match["tags"]) | set(e["tags"]))
             match["keys"] = sorted(set(match["keys"]) | set(keys_of(e)))
         else:
@@ -276,19 +246,41 @@ def merge(events):
     return sorted(out, key=lambda e: (e["start"], e["name"]))
 
 
-def select(state, cfg):
+def upcoming(state):
+    """Everything known from the feeds, whether it fits or not."""
     today = date.today().isoformat()
-    events = merge(e for s in state["events"].values() for e in s if e["end"] >= today)
-    for e in events:
-        e["topics"] = topics_of(e, cfg)
-    return [e for e in events if wanted(e, cfg)]
+    return merge(e for s in state["events"].values() for e in s if e["end"] >= today)
+
+
+def verdict(state, event):
+    return next((state["judged"][k] for k in event["keys"] if k in state["judged"]), None)
+
+
+def picks(state):
+    """What the AI selected from the feeds plus what it found on the web."""
+    today = date.today().isoformat()
+    chosen = []
+    for e in upcoming(state):
+        v = verdict(state, e)
+        if v and v["reason"]:
+            chosen.append({**e, "reason": v["reason"]})
+    return merge(chosen + [e for e in state["found"] if e["end"] >= today])
 
 
 def load_state():
+    state = {"events": {}, "judged": {}, "found": [], "interests": "", "seen": {}, "seen_posts": [], "failures": {}}
     try:
-        return json.loads((STATE_DIR / "state.json").read_text())
+        state.update(json.loads((STATE_DIR / "state.json").read_text()))
     except FileNotFoundError:
-        return {"events": {}, "seen": {}, "seen_posts": [], "failures": {}}
+        pass
+    return state
+
+
+def save_state(state):
+    cutoff = (date.today() - timedelta(days=60)).isoformat()
+    state["seen"] = {k: end for k, end in state["seen"].items() if end >= cutoff}
+    state["judged"] = {k: v for k, v in state["judged"].items() if v["end"] >= cutoff}
+    write_atomic(STATE_DIR / "state.json", json.dumps(state))
 
 
 def write_atomic(path, text):
@@ -313,10 +305,12 @@ def where(e):
 
 def print_events(events):
     for e in events:
-        label = "/".join(e["topics"]) or e["source"]
-        print(f"{when(e):<19} {e['name']}  [{label}]\n{'':<19} {where(e)}  {e['url']}")
+        print(f"{when(e):<19} {e['name']}  ({where(e)})")
+        for line in (e.get("reason"), e.get("tickets") and f"Tickets: {e['tickets']}", e["url"]):
+            if line:
+                print(f"{'':<19} {line}")
         if e["cfp"] and e["cfp"] >= date.today().isoformat():
-            print(f"{'':<19} call for papers open until {e['cfp']}")
+            print(f"{'':<19} Call for papers open until {e['cfp']}")
 
 
 def ics_text(value):
@@ -344,6 +338,7 @@ def to_ics(events):
                   f"DTSTART;VALUE=DATE:{e['start'].replace('-', '')}", f"DTEND;VALUE=DATE:{end:%Y%m%d}",
                   f"SUMMARY:{ics_text(e['name'])}", f"LOCATION:{ics_text(where(e))}"]
         lines += [f"URL:{e['url']}"] if e["url"] else []
+        lines += [f"DESCRIPTION:{ics_text(e['reason'])}"] if e.get("reason") else []
         lines += ["TRANSP:TRANSPARENT", "END:VEVENT"]
     return "\r\n".join(map(fold, lines + ["END:VCALENDAR"])) + "\r\n"
 
@@ -367,15 +362,13 @@ def send(title, body, cfg):
 
 # ---------- commands ----------
 
-def check(cfg, notify):
-    state = load_state()
+def refresh(cfg, state):
+    """Fetch all feeds into state. Returns (ticket news, all sources failed)."""
     sources = {"developers.events": src_developers_events, "confs.tech": src_confs_tech,
-               "foss.events": src_foss_events}
-    if cfg.get("ctf", {}).get("enabled", True):
-        sources["ctftime"] = src_ctftime
+               "foss.events": src_foss_events, "ctftime": src_ctftime}
     for c in cfg.get("calendar", []):
         sources[f"calendar {c['name']}"] = lambda cfg, c=c: parse_ics(fetch(c["url"]), c["name"])
-    posts, broken, failed = [], [], 0
+    feeds, posts, failed = cfg.get("feed", []), [], 0
 
     def attempt(name, fn):
         nonlocal failed
@@ -388,10 +381,8 @@ def check(cfg, notify):
             return result
         except Exception as e:  # one broken site must not stop the others
             failed += 1
-            count = state["failures"][name] = state["failures"].get(name, 0) + 1
+            state["failures"][name] = state["failures"].get(name, 0) + 1
             print(f"warning: {name}: {type(e).__name__}: {e}", file=sys.stderr)
-            if count == FAILURES_BEFORE_ALERT:
-                broken.append(name)
             return None
 
     today = date.today()
@@ -400,114 +391,209 @@ def check(cfg, notify):
         result = attempt(name, lambda: fn(cfg))
         if result is not None:  # on failure keep what we knew
             state["events"][name] = [e for e in result if e["end"] >= today.isoformat()]
-    feeds = cfg.get("feed", [])
     for f in feeds:
         for p in attempt(f"feed {f['name']}", lambda: parse_feed(fetch(f["url"]), f["name"])) or []:
             recent = p["date"] >= (today - timedelta(days=30)).isoformat()
             if recent and p["url"] not in state["seen_posts"] and \
                     any(has_word(k, p["title"].lower()) for k in f.get("keywords", [])):
                 posts.append(p)
+    return posts, failed == len(sources) + len(feeds)
 
-    events = select(state, cfg)
-    new = [e for e in events if not any(k in state["seen"] for k in e["keys"])]
-    write_atomic(STATE_DIR / "events.ics", to_ics(events))
 
-    if posts:
-        print("NEWS")
-        for p in posts:
-            print(f"{p['date']:<19} {p['title']}  [{p['source']}]\n{'':<19} {p['url']}")
-        print()
-    print(f"{len(new)} new event(s), {len(events)} upcoming in total")
-    print_events(new)
-
+def check(cfg, state, notify):
+    """Free: refresh the feeds and report ticket news. New events wait for the AI."""
+    posts, all_failed = refresh(cfg, state)
+    for p in posts:
+        print(f"{p['date']:<19} {p['title']}  [{p['source']}]\n{'':<19} {p['url']}")
+    unjudged = sum(verdict(state, e) is None for e in upcoming(state))
+    print(f"{len(posts)} ticket/news post(s). {unjudged} event(s) waiting for the next AI search.")
     delivered = True
     if notify:
         for p in posts:
             delivered &= send(f"{p['source']}: {p['title']}", p["url"], cfg)
-        if new:
-            shown = [f"{when(e)}  {e['name']} ({where(e)})" + (f"\n{e['url']}" if len(new) <= 5 else "")
-                     for e in new[:8]]
-            if len(new) > 8:
-                shown.append(f"… and {len(new) - 8} more: {HERE / 'events.py'} list")
-            delivered &= send(f"{len(new)} new tech event(s)", "\n".join(shown), cfg)
+        broken = [n for n, count in state["failures"].items() if count == FAILURES_BEFORE_ALERT]
         if broken:
             send("event-crawler: source keeps failing", ", ".join(broken), cfg)
-    if delivered:  # otherwise they stay "new" and are retried next time
-        for e in events:
-            state["seen"].update(dict.fromkeys(e["keys"], e["end"]))
+    if delivered:  # otherwise they are retried next time
         state["seen_posts"] = (state["seen_posts"] + [p["url"] for p in posts])[-500:]
-    cutoff = (today - timedelta(days=60)).isoformat()
-    state["seen"] = {k: end for k, end in state["seen"].items() if end >= cutoff}
-    write_atomic(STATE_DIR / "state.json", json.dumps(state))
-    if not delivered:
+    else:
         print("notification could not be delivered, will retry", file=sys.stderr)
-    return 0 if delivered and failed < len(sources) + len(feeds) else 1
+    save_state(state)
+    return 0 if delivered and not all_failed else 1
 
 
-def install(args):
-    config = Path(args.config).resolve()
-    service = f"""[Unit]
-Description=Check for new tech events
+def link_works(url):
+    """AI answers can contain wrong links, so open each one. Only public addresses are contacted."""
+    try:
+        for info in socket.getaddrinfo(urlsplit(url).hostname, None):
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return False
+        req = urllib.request.Request(url, headers={"User-Agent": "event-crawler/1.0"})
+        urllib.request.urlopen(req, timeout=20).close()
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code in (401, 403, 405, 429) or e.code >= 500  # exists, but turns programs away
+    except (OSError, ValueError):
+        return False
+
+
+def accept_found(raw):
+    """Turn one AI search result into an event, or None if it does not hold up."""
+    try:
+        start, end = date.fromisoformat(raw["start"]), date.fromisoformat(raw["end"])
+    except ValueError:
+        return None
+    if end < date.today() or start > date.today() + timedelta(days=550) or not raw["name"].strip():
+        return None
+    e = make_event(raw["name"], raw["url"], start.isoformat(), end.isoformat(), raw["city"], raw["country"],
+                   online=raw["online"], source="web search")
+    if not e["url"] or not link_works(e["url"]):
+        return None
+    return {**e, "reason": clean(raw["reason"]), "tickets": clean(raw["tickets"])}
+
+
+def search(cfg, state, claude, interests, notify):
+    """AI: judge new feed events, look for more on the web, report what is new."""
+    fingerprint = hashlib.sha256(interests.encode()).hexdigest()
+    if state["interests"] != fingerprint:  # interests.md was edited: start judging afresh
+        state.update(interests=fingerprint, judged={}, found=[])
+    problems = []
+    try:
+        waiting = [e for e in upcoming(state) if verdict(state, e) is None]
+        print(f"Judging {len(waiting)} events from the feeds ...", flush=True)
+        for batch, reasons in claude.judge(waiting):
+            for n, e in enumerate(batch):
+                for k in e["keys"]:
+                    state["judged"][k] = {"reason": clean(reasons.get(n)), "end": e["end"]}
+            save_state(state)
+    except Exception as e:
+        problems.append(f"judging: {type(e).__name__}: {e}")
+    try:
+        print("Searching the web, this can take several minutes ...", flush=True)
+        raw = claude.discover(picks(state))
+        found = [e for e in map(accept_found, raw) if e]
+        if len(found) < len(raw):
+            print(f"Dropped {len(raw) - len(found)} web result(s) with a dead link or impossible date.")
+        state["found"] = [e for e in state["found"] if e["end"] >= date.today().isoformat()] + found
+    except Exception as e:
+        problems.append(f"web search: {type(e).__name__}: {e}")
+
+    chosen = picks(state)
+    new = [e for e in chosen if not any(k in state["seen"] for k in e["keys"])]
+    write_atomic(STATE_DIR / "events.ics", to_ics(chosen))
+    print(f"\n{len(new)} new suggestion(s), {len(chosen)} in total\n")
+    print_events(new)
+    print(f"\nThis run: about ${claude.cost:.2f}, including {claude.searches} web searches")
+
+    delivered = True
+    if notify and new:
+        shown = [f"{when(e)}  {e['name']} ({where(e)})\n{e.get('reason') or ''}" for e in new[:8]]
+        if len(new) > 8:
+            shown.append(f"... and {len(new) - 8} more, see: events.py list")
+        delivered = send(f"{len(new)} new event(s) for you", "\n".join(shown), cfg)
+    if notify and problems:
+        send("event-crawler: AI search had a problem", "\n".join(problems), cfg)
+    if delivered:
+        for e in chosen:
+            state["seen"].update(dict.fromkeys(e["keys"], e["end"]))
+    else:
+        print("notification could not be delivered, will retry", file=sys.stderr)
+    save_state(state)
+    for p in problems:
+        print(f"error: {p}", file=sys.stderr)
+    return 0 if delivered and not problems else 1
+
+
+UNITS = {"event-crawler-check": ("check --notify", "*-*-* 10,18:00:00", "ticket news, twice a day"),
+         "event-crawler-search": ("search --notify", "Sat *-*-* 11:00:00", "AI event search, weekly")}
+
+
+def systemctl(*args, check=True):
+    subprocess.run(["systemctl", "--user", *args], check=check)
+
+
+def install():
+    if not KEY_FILE.exists():
+        key = os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
+            print("Set ANTHROPIC_API_KEY first, the weekly AI search needs it.", file=sys.stderr)
+            return 1
+        KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(f"ANTHROPIC_API_KEY={key}\n")
+        print(f"Saved your API key to {KEY_FILE} (readable only by you).")
+    for name, (command, calendar, about) in UNITS.items():
+        # No automatic restart for the search: a failing run would cost money again and again.
+        restart = "Restart=on-failure\nRestartSec=10min\n" if name.endswith("check") else ""
+        write_atomic(UNIT_DIR / f"{name}.service", f"""[Unit]
+Description=event-crawler: {about}
 
 [Service]
 Type=oneshot
-ExecStart="{sys.executable}" "{HERE / 'events.py'}" --config "{config}" check --notify
-Restart=on-failure
-RestartSec=10min
-"""
-    timer = """[Unit]
-Description=Check for new tech events twice a day
+EnvironmentFile={KEY_FILE}
+ExecStart="{sys.executable}" "{HERE / 'events.py'}" {command}
+{restart}""")
+        write_atomic(UNIT_DIR / f"{name}.timer", f"""[Unit]
+Description=event-crawler: {about}
 
 [Timer]
-OnCalendar=*-*-* 10,18:00:00
+OnCalendar={calendar}
 RandomizedDelaySec=10min
 Persistent=true
 
 [Install]
 WantedBy=timers.target
-"""
-    write_atomic(UNIT_DIR / "event-crawler.service", service)
-    write_atomic(UNIT_DIR / "event-crawler.timer", timer)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now", "event-crawler.timer"], check=True)
-    print("Installed. Logs: journalctl --user -u event-crawler")
+""")
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", *(f"{n}.timer" for n in UNITS))
+    print("Installed. Logs: journalctl --user -u 'event-crawler-*'")
+    return 0
 
 
 def uninstall():
-    subprocess.run(["systemctl", "--user", "disable", "--now", "event-crawler.timer"], check=False)
-    for name in ("event-crawler.service", "event-crawler.timer"):
-        (UNIT_DIR / name).unlink(missing_ok=True)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    print("Timer removed.")
+    systemctl("disable", "--now", *(f"{n}.timer" for n in UNITS), check=False)
+    for name in UNITS:
+        (UNIT_DIR / f"{name}.service").unlink(missing_ok=True)
+        (UNIT_DIR / f"{name}.timer").unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    print(f"Timers removed. The saved API key is still in {KEY_FILE}")
+    return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", default=HERE / "config.toml")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="fetch all sources and show what is new")
-    c.add_argument("--notify", action="store_true", help="also send notifications")
-    ls = sub.add_parser("list", help="show all upcoming events from the last check")
-    ls.add_argument("topic", nargs="?", help="only this topic, e.g. security")
+    for name, text in (("search", "AI: pick events that fit interests.md and search the web (costs money)"),
+                       ("check", "refresh the feeds and look for ticket news (free)")):
+        sub.add_parser(name, help=text).add_argument("--notify", action="store_true", help="also send notifications")
+    sub.add_parser("list", help="show all current suggestions")
     sub.add_parser("test-notify", help="send a test notification")
-    sub.add_parser("install", help="run automatically twice a day (systemd user timer)")
-    sub.add_parser("uninstall", help="remove the timer")
+    sub.add_parser("install", help="check twice a day and search weekly (systemd user timers)")
+    sub.add_parser("uninstall", help="remove the timers")
     args = ap.parse_args()
-    cfg = tomllib.loads(Path(args.config).read_text())
-    if args.cmd == "check":
-        return check(cfg, args.notify)
+    cfg = tomllib.loads((HERE / "config.toml").read_text())
+
     if args.cmd == "list":
-        state = load_state()
-        if not state["events"]:
-            print("Nothing fetched yet, run: events.py check")
-        print_events([e for e in select(state, cfg) if not args.topic or args.topic in e["topics"]])
-    elif args.cmd == "test-notify":
+        chosen = picks(load_state())
+        print_events(chosen)
+        if not chosen:
+            print("No suggestions yet, run: uv run events.py search")
+        return 0
+    if args.cmd == "test-notify":
         return 0 if send("event-crawler works", "You will hear about new events here.", cfg) else 1
-    elif args.cmd == "install":
-        install(args)
-    else:
-        uninstall()
-    return 0
+    if args.cmd in ("install", "uninstall"):
+        return install() if args.cmd == "install" else uninstall()
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # check and search must not overwrite each other's state
+        state = load_state()
+        if args.cmd == "check":
+            return check(cfg, state, args.notify)
+        import ai  # only this command needs the anthropic library
+        interests = (HERE / "interests.md").read_text().strip()
+        refresh(cfg, state)  # ticket news found here is reported by the next check
+        return search(cfg, state, ai.Claude(cfg.get("ai", {}), interests), interests, args.notify)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,32 @@
 # event-crawler
 
-Finds programming / security / AI events and tells you about new ones. Needs only Python 3.11+.
+Describe the events you like in plain words in `interests.md`. Claude picks the ones that fit and tells you why.
+
+Needs [uv](https://docs.astral.sh/uv/) and an Anthropic API key in `ANTHROPIC_API_KEY`.
 
 ```
-./events.py check         # fetch everything, show what is new
-./events.py list          # all upcoming events
-./events.py list security # one topic
-./events.py test-notify   # does the notification reach me?
-./events.py install       # check automatically twice a day (systemd user timer)
-./events.py uninstall
+uv run events.py search       # AI: pick fitting events and search the web (costs money)
+uv run events.py list         # show all current suggestions
+uv run events.py check        # refresh the feeds, look for ticket news (free)
+uv run events.py test-notify  # does a notification reach me?
+uv run events.py install      # check twice a day, search weekly (systemd user timers)
+uv run events.py uninstall
 ```
 
-Everything you might want to change (countries, topics, phone push, extra calendars and blogs) is in `config.toml`.
+## How it works
 
-**Sources:** CCC calendar and blog, developers.events, confs.tech, foss.events, CTFtime.
-Add any other iCal or RSS/Atom URL in `config.toml`, e.g. a local hackerspace or a Meetup group.
+1. **Feeds** (free): CCC calendar, developers.events, confs.tech, foss.events, CTFtime.
+2. **Judging** (AI): Claude compares each event with `interests.md`. Every event is judged once;
+   if you edit `interests.md`, all are judged again.
+3. **Web search** (AI): Claude looks for events the feeds miss. Results with a dead link or impossible date are dropped.
+4. **Ticket news** (free): new CCC blog posts about tickets are reported within a day, without AI.
 
-**Calendar:** each check writes `~/.local/state/event-crawler/events.ics`, which you can import into a calendar app.
+Each search prints its approximate cost. Model, search limit, notifications and extra feeds are set in `config.toml`.
 
-If a source fails three checks in a row you get a notification, so it can't break silently.
-Tests: `python3 -m unittest`
+AI results can still be wrong: check the date on the event's page before booking anything.
+The text of `interests.md` is sent to Anthropic, so keep private details out of it.
+
+Suggestions are also written to `~/.local/state/event-crawler/events.ics` for your calendar app.
+`install` saves the API key to `~/.config/event-crawler/env`, readable only by you.
+
+Tests (no network, no cost): `uv run python -m unittest`

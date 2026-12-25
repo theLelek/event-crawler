@@ -1,22 +1,10 @@
-# What counts as interesting. Edit freely, then run: ./events.py list
+# WHAT you like is described in plain words in interests.md. This file is only the technical part.
 
-# In-person events are kept only in these countries. Empty list = everywhere.
-countries = ["Austria", "Germany", "Switzerland", "Czechia", "Slovakia", "Hungary", "Slovenia"]
-
-# Also keep online conferences?
-online = true
-
-# Names that are always kept, wherever they are (case-insensitive substring).
-always = ["fosdem", "def con", "black hat europe", "troopers", "hack.lu", "bornhack", "may contain hackers", "why2025"]
-
-# Names that are always dropped.
-exclude = []
-
-# An event needs at least one keyword (whole word, matched in name and tags).
-[topics]
-security = ["security", "cybersecurity", "infosec", "appsec", "hacking", "hacker", "bsides", "owasp", "offensive-security", "offensivecon", "cyber", "cyb3r", "pentest", "privacy", "cryptography", "malware", "ctf"]
-ai = ["ai", "artificial-intelligence", "machine-learning", "ml", "llm", "agentic", "agentic-ai", "deep-learning"]
-programming = ["programming", "software", "development", "developer", "developers", "software-development", "software-engineering", "open-source", "linux", "python", "rustlang", "rust", "go", "golang", "java", "javascript", "typescript", "kotlin", "c++", "php", "gophercon", "pycon"]
+[ai]
+model = "claude-opus-5-6"
+effort = "medium"     # low = cheaper, high = more thorough
+max_searches = 15     # web searches per request
+max_usd = 3.0         # stop continuing a web search once it has cost about this much
 
 [notify]
 desktop = true
@@ -24,21 +12,12 @@ desktop = true
 # Anyone who knows the topic name can read it.
 ntfy_url = ""
 
-[ctf]
-# CTF competitions from ctftime.org
-enabled = true
-online = true
-# CTFtime's rating weight, for online CTFs only. ~20+ means established, 0 = show all.
-min_weight = 20
-days_ahead = 60
-
-# Extra calendars. Everything in them is kept (no filters).
-# Meetup groups offer: https://www.meetup.com/<group>/events/ical/
+# Extra calendars. Meetup groups offer: https://www.meetup.com/<group>/events/ical/
 [[calendar]]
 name = "CCC"
 url = "https://events.ccc.de/calendar/events.ics"
 
-# Blogs/RSS: you get a notification when a new post title matches a keyword.
+# Blogs/RSS: you get a notification when a new post title matches a keyword (no AI involved).
 # This is how you hear about ticket sales BEFORE they are sold out.
 [[feed]]
 name = "CCC blog"

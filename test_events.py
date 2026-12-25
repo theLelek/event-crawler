@@ -6,27 +6,9 @@ from unittest import mock
 
 import events as ev
 
-CFG = {"countries": ["Austria", "Czechia"], "online": True, "always": ["fosdem"], "exclude": ["boring"],
-       "topics": {"ai": ["ai"], "security": ["security", "bsides"]}}
-
 
 def event(name, start="2027-04-07", **kw):
-    e = ev.make_event(name, kw.pop("url", ""), start, **kw)
-    e["topics"] = ev.topics_of(e, CFG)
-    return e
-
-
-class Filter(unittest.TestCase):
-    def test_wanted(self):
-        self.assertTrue(ev.wanted(event("BSides X", country="Czech Republic"), CFG))
-        self.assertFalse(ev.wanted(event("BSides X", country="U.S.A."), CFG))
-        self.assertTrue(ev.wanted(event("BSides X", online=True), CFG))
-        self.assertTrue(ev.wanted(event("FOSDEM 2027", country="Belgium"), CFG))
-        self.assertFalse(ev.wanted(event("Boring Security", country="Austria"), CFG))
-
-    def test_whole_words_only(self):
-        self.assertEqual(event("Email maintainers")["topics"], [])
-        self.assertEqual(event("AI Day")["topics"], ["ai"])
+    return ev.make_event(name, kw.pop("url", ""), start, **kw)
 
 
 class Merge(unittest.TestCase):
@@ -69,46 +51,102 @@ class Parse(unittest.TestCase):
         self.assertEqual(ev.parse_ics(text, "x")[0]["name"], ("Sécurité; " * 20).strip())
 
 
-class Check(unittest.TestCase):
-    """Whole run with the network and notifications faked."""
+SOON = (date.today() + timedelta(days=30)).isoformat()
+
+
+class FakeClaude:
+    cost, searches = 0, 0
+
+    def __init__(self, reasons, found=()):
+        self.reasons, self.found, self.asked = reasons, list(found), []
+
+    def judge(self, events):
+        self.asked += [e["name"] for e in events]
+        yield events, {n: self.reasons[e["name"]] for n, e in enumerate(events) if e["name"] in self.reasons}
+
+    def discover(self, known):
+        return self.found
+
+
+def web_result(**kw):
+    return {"name": "Hackspace Party", "url": "https://x.org", "start": SOON, "end": SOON, "city": "Wien",
+            "country": "Austria", "online": False, "reason": "near you", "tickets": "at the door", **kw}
+
+
+class Runs(unittest.TestCase):
+    """Whole runs with network, AI and notifications faked."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        soon = (date.today() + timedelta(days=30)).isoformat()
-        self.good = mock.Mock(return_value=[event("BSides Wien", soon, country="Austria")])
+        self.good = mock.Mock(return_value=[event("BSides Wien", SOON), event("SAP Day", SOON)])
         self.send = mock.Mock(return_value=True)
         bad = mock.Mock(side_effect=OSError("down"))
         for p in (mock.patch.object(ev, "STATE_DIR", ev.Path(tmp.name)), mock.patch.object(ev, "send", self.send),
+                  mock.patch.object(ev, "link_works", lambda url: "dead" not in url),
                   mock.patch.object(ev, "src_developers_events", self.good),
                   mock.patch.object(ev, "src_confs_tech", bad), mock.patch.object(ev, "src_foss_events", bad),
+                  mock.patch.object(ev, "src_ctftime", bad),
                   mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
             p.start()
             self.addCleanup(p.stop)
-        self.cfg = {**CFG, "ctf": {"enabled": False}}
 
-    def titles(self):
-        return [c.args[0] for c in self.send.call_args_list]
+    def run_search(self, claude, interests="security"):
+        state = ev.load_state()
+        ev.refresh({}, state)
+        return ev.search({}, state, claude, interests, True)
 
-    def test_notifies_once_and_reports_broken_sources(self):
-        self.assertEqual(ev.check(self.cfg, True), 0)
-        ev.check(self.cfg, True)
-        self.assertEqual(self.titles(), ["1 new tech event(s)"])
-        ev.check(self.cfg, True)
-        self.assertIn("keeps failing", self.titles()[-1])
+    def names(self):
+        return [e["name"] for e in ev.picks(ev.load_state())]
+
+    def test_picks_are_reported_once_and_judged_once(self):
+        first, second = FakeClaude({"BSides Wien": "fits"}, [web_result()]), FakeClaude({})
+        self.assertEqual(self.run_search(first), 0)
+        self.assertEqual(self.names(), ["BSides Wien", "Hackspace Party"])
+        self.assertEqual(self.run_search(second), 0)
+        self.assertEqual(second.asked, [])
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_changed_interests_judge_again(self):
+        self.run_search(FakeClaude({"BSides Wien": "fits"}))
+        self.run_search(FakeClaude({"SAP Day": "fits"}), "sap")
+        self.assertEqual(self.names(), ["SAP Day"])
+
+    def test_bad_web_results_are_dropped(self):
+        self.run_search(FakeClaude({}, [web_result(url="https://dead.org"), web_result(start="soon"),
+                                        web_result(start="2020-01-01", end="2020-01-02"),
+                                        web_result(url="javascript:x")]))
+        self.assertEqual(self.names(), [])
+
+    def test_ai_failure_is_reported_and_retried(self):
+        broken = FakeClaude({})
+        broken.judge = mock.Mock(side_effect=RuntimeError("no credit"))
+        self.assertEqual(self.run_search(broken), 1)
+        self.assertIn("problem", self.send.call_args.args[0])
+        self.run_search(FakeClaude({"BSides Wien": "fits"}))
+        self.assertEqual(self.names(), ["BSides Wien"])
 
     def test_undelivered_is_retried(self):
         self.send.return_value = False
-        self.assertEqual(ev.check(self.cfg, True), 1)
+        self.assertEqual(self.run_search(FakeClaude({"BSides Wien": "fits"})), 1)
         self.send.return_value = True
-        self.assertEqual(ev.check(self.cfg, True), 0)
-        self.assertEqual(self.titles(), ["1 new tech event(s)"] * 2)
+        self.assertEqual(self.run_search(FakeClaude({})), 0)
+        self.assertEqual([c.args[0] for c in self.send.call_args_list], ["1 new event(s) for you"] * 2)
 
-    def test_failed_source_keeps_old_events(self):
-        ev.check(self.cfg, True)
+    def test_check_warns_about_broken_source_and_keeps_events(self):
+        for _ in range(3):
+            ev.check({}, ev.load_state(), True)
+        self.assertIn("keeps failing", self.send.call_args.args[0])
         self.good.side_effect = OSError("down")
-        self.assertEqual(ev.check(self.cfg, True), 1)
-        self.assertEqual(len(ev.select(ev.load_state(), self.cfg)), 1)
+        self.assertEqual(ev.check({}, ev.load_state(), True), 1)
+        self.assertEqual(len(ev.upcoming(ev.load_state())), 2)
+
+
+class Links(unittest.TestCase):
+    def test_local_addresses_are_never_opened(self):
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            self.assertFalse(ev.link_works("http://127.0.0.1/admin"))
+            urlopen.assert_not_called()
 
 
 if __name__ == "__main__":
