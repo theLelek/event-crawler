@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -58,6 +59,34 @@ class Parse(unittest.TestCase):
         with mock.patch.object(ev, "fetch", return_value="<html></html>"), self.assertRaises(ValueError):
             ev.src_dev_events({})
 
+    def test_luma(self):
+        def entry(url, name, country="AT", region="Vienna", zone="Europe/Vienna"):
+            geo = {"country_code": country, "country": country, "city": "X", "region": region} if country else None
+            return {"event": {"url": url, "name": name, "start_at": "2027-02-06T08:00:00.000Z", "end_at": None,
+                              "timezone": zone, "location_type": "offline", "geo_address_info": geo}}
+        hits = [entry("a", "Wearables Hackathon"), entry("b", "Jazz Night"), entry("c", "Meetup", region="Upper Austria"),
+                entry("d", "Hack Pune", "IN"), entry("e", "Hack Secret", None), entry("f", "Hack Far", None, zone="Asia/Tokyo")]
+        cfg = {"luma": {"searches": ["x", "y"], "around": [[48.2, 16.37]], "countries": ["AT"], "everything_in": ["Upper Austria"]}}
+        with mock.patch.object(ev, "fetch", return_value=json.dumps({"entries": hits})), \
+                mock.patch("time.sleep"):
+            got = ev.src_luma(cfg)
+        self.assertEqual([e["url"][-1] for e in got], ["a", "c", "e"])
+
+    def test_aisafety(self):
+        def card(when, apply="1 Jan 2099"):
+            return ('<li id="recA1" class="card" data-card=""><h3><a href="https://espr.camp/?utm_source=x&amp;utm_medium=y" '
+                    'class="t">ESPR<span> (opens)</span></a></h3><p><span>Location<!-- -->: </span>Somerset, UK</p>'
+                    f'<p>{when}</p><p class="paragraph-small x">Game theory.</p><p>Apply by {apply}</p></li>')
+        page = card("11 days · Starts 7 Aug 2098") + card("3 months · Starts 7 Aug 2098") + card("5 days · Starts in 2098") \
+            + card("5 days · Starts 7 Aug 2098", "1 Jan 2020") \
+            + card("5 days · Starts 7 Aug 2098").replace("Apply by 1 Jan 2099", "Applications closed")
+        with mock.patch.object(ev, "fetch", return_value=page):
+            e, = ev.src_aisafety({})
+        self.assertEqual((e["name"], e["url"], e["start"], e["end"], e["city"], e["country"], e["apply"]),
+                         ("ESPR", "https://espr.camp/", "2098-08-07", "2098-08-17", "Somerset", "UK", "2099-01-01"))
+        with mock.patch.object(ev, "fetch", return_value=""), self.assertRaises(ValueError):
+            ev.src_aisafety({})
+
     def test_unsafe_url_and_control_chars_dropped(self):
         e = event("a\x1b[31mb", url="javascript:alert(1)")
         self.assertEqual((e["name"], e["url"]), ("a[31mb", ""))
@@ -104,7 +133,8 @@ class Runs(unittest.TestCase):
                   mock.patch.object(ev, "src_developers_events", self.good),
                   mock.patch.object(ev, "src_confs_tech", bad), mock.patch.object(ev, "src_foss_events", bad),
                   mock.patch.object(ev, "src_ctftime", bad), mock.patch.object(ev, "src_hacktrack", bad),
-                  mock.patch.object(ev, "src_dev_events", bad),
+                  mock.patch.object(ev, "src_dev_events", bad), mock.patch.object(ev, "src_luma", bad),
+                  mock.patch.object(ev, "src_aisafety", bad),
                   mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
             p.start()
             self.addCleanup(p.stop)

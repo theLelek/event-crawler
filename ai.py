@@ -96,12 +96,14 @@ class Claude:
             "Search the web for upcoming events in the next 12 months that fit these interests and are not "
             "already known. Conference databases are covered already, so concentrate on what they miss: "
             "community and hackerspace events, local meetups and one-off events near this person, university "
-            "and research events, newly announced editions. If the interests include hackathons, spend about a third "
+            "and research events, newly announced editions, and residential camps, summer schools and short bootcamps "
+            "that need an application, often half a year ahead. If the interests include hackathons, spend about a third "
             "of the searches on them: those run by universities, student groups, cities and communities in this "
             f"person's country and its neighbours, also in the local language. You have at most {searches} searches.\n\n"
             "Only return an event if a page you actually saw states its date for the coming edition; never "
-            "guess from earlier years. url is the event's own page. Dates are YYYY-MM-DD. For online events "
-            "leave city and country empty. In tickets, say when or how to get tickets or register, or use an "
+            "guess from earlier years. url is the event's own page, "
+            "never a listing or search page. Dates are YYYY-MM-DD. For online events "
+            "leave city and country empty. In tickets, say when or how to get tickets, register or apply, with any deadline, or use an "
             "empty string if you did not find out. Returning few or no events is fine.",
             FOUND,
             [{"type": "web_search_20260318", "name": "web_search", "max_uses": searches},

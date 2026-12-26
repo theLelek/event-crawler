@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 HERE = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "event-crawler"
@@ -61,12 +61,12 @@ def clean(text):
 
 
 def make_event(name, url, start, end=None, city="", country="", tags=(), online=False,
-               source="", cfp=None):
+               source="", cfp=None, apply=None):
     url = clean(url)
     return {"name": clean(name), "url": url if url.startswith(("https://", "http://")) else "",
             "start": start, "end": max(end or start, start), "city": clean(city),
             "country": clean(country), "tags": [clean(t).lower() for t in tags],
-            "online": bool(online), "source": source, "cfp": cfp}
+            "online": bool(online), "source": source, "cfp": cfp, "apply": apply}
 
 
 def iso_from_ms(ms):
@@ -186,6 +186,75 @@ def src_dev_events(cfg):
     return out
 
 
+LUMA_NAMES = re.compile(r"hack|buildathon|datathon|game ?jam|\bctf\b", re.I)
+
+
+def src_luma(cfg):
+    """Luma's public event search, set up in config.toml. It is fuzzy, so unrelated hits are dropped."""
+    conf = cfg.get("luma", {})
+
+    # "hackathon" near a point and "hackathon <city>" give different results, so both are used.
+    queries = [{"query": q} for q in conf.get("searches", [])]
+    queries += [{"query": "hackathon", "latitude": lat, "longitude": lon} for lat, lon in conf.get("around", [])]
+
+    def ask(query):
+        url = "https://api.luma.com/discover/get-paginated-events?" + urlencode({"pagination_limit": 50, **query})
+        return json.loads(fetch(url))["entries"]
+
+    found = {}
+    for query in queries:
+        found |= {x["event"]["url"]: x["event"] for x in ask(query)}
+        time.sleep(1)  # Luma turns away bursts of requests
+    out = []
+    for e in found.values():
+        geo, zone = e.get("geo_address_info") or {}, e.get("timezone") or ""
+        # Some organisers hide the place; the time zone still tells the continent.
+        near = geo["country_code"] in conf.get("countries", []) if geo.get("country_code") else zone.startswith("Europe/")
+        if not near or not (LUMA_NAMES.search(e["name"]) or geo.get("region") in conf.get("everything_in", [])):
+            continue
+        out.append(make_event(e["name"], f"https://luma.com/{e['url']}", e["start_at"][:10],
+                              (e.get("end_at") or e["start_at"])[:10], geo.get("city"), geo.get("country"),
+                              ["luma"] if geo.get("country_code") else ["luma", f"place hidden, time zone {zone}"],
+                              e.get("location_type") == "online", "luma"))
+    return out
+
+
+def day_month_year(text):
+    return datetime.strptime(text, "%d %b %Y").date()
+
+
+def src_aisafety(cfg):
+    """Camps, bootcamps and short courses about AI and reasoning, such as ESPR. Long fellowships are left out."""
+    page = fetch("https://aisafety.com/training")
+    out, cards = [], re.findall(r'<li id="rec\w+"[^>]*data-card.*?</li>', page, re.S)
+    if not cards:
+        raise ValueError("returned no events, format may have changed")
+    for card in cards:
+        link = re.search(r'<h3><a href="([^"]+)"[^>]*>(.*?)<', card, re.S)
+        text = html.unescape(re.sub(r"<[^>]+>", "\n", card))
+        dates = re.search(r"(\d+) (day|week)s? · Starts (\d+ \w{3} \d{4})", text)
+        if not link or not dates or "Applications closed" in text:
+            continue  # too late, no exact date yet, or months long
+        days = int(dates[1]) * (7 if dates[2] == "week" else 1)
+        if days > 31:
+            continue
+        start = day_month_year(dates[3])
+        place = re.search(r"Location\s*:\s*([^\n]+)", text)
+        place = place[1].strip() if place else ""
+        deadline = re.search(r"Apply by (\d+ \w{3} \d{4})", text)
+        deadline = day_month_year(deadline[1]).isoformat() if deadline else None
+        if deadline and deadline < date.today().isoformat():
+            continue
+        about = re.search(r'<p class="paragraph-small[^>]*>(.*?)</p>', card, re.S)
+        about = html.unescape(re.sub(r"<[^>]+>", "", about[1])) if about else ""
+        city, _, country = place.rpartition(", ")
+        out.append(make_event(html.unescape(link[2]), html.unescape(link[1]).split("?utm_")[0], start.isoformat(),
+                              (start + timedelta(days=days - 1)).isoformat(), city, country,
+                              ["camp or course, needs an application", about], place == "Online",
+                              "aisafety.com", apply=deadline))
+    return out
+
+
 def parse_ics(text, source):
     text = re.sub(r"\r?\n[ \t]", "", text)  # unfold continuation lines
     out = []
@@ -260,6 +329,7 @@ def merge(events):
         if match:
             for field in ("url", "city", "country", "cfp"):
                 match[field] = match[field] or e[field]
+            match["apply"] = match.get("apply") or e.get("apply")
             match["online"] = match["online"] or e["online"]
             for field in ("reason", "tickets"):  # set on events found by the AI
                 if e.get(field):
@@ -339,6 +409,8 @@ def print_events(events):
                 print(f"{'':<19} {line}")
         if e["cfp"] and e["cfp"] >= date.today().isoformat():
             print(f"{'':<19} Call for papers open until {e['cfp']}")
+        if e.get("apply"):
+            print(f"{'':<19} Apply by {e['apply']}")
 
 
 def ics_text(value):
@@ -394,7 +466,8 @@ def refresh(cfg, state):
     """Fetch all feeds into state. Returns (ticket news, all sources failed)."""
     sources = {"developers.events": src_developers_events, "confs.tech": src_confs_tech,
                "foss.events": src_foss_events, "ctftime": src_ctftime,
-               "hacktrack-eu": src_hacktrack, "dev.events": src_dev_events}
+               "hacktrack-eu": src_hacktrack, "dev.events": src_dev_events,
+               "luma": src_luma, "aisafety.com": src_aisafety}
     for c in cfg.get("calendar", []):
         sources[f"calendar {c['name']}"] = lambda cfg, c=c: parse_ics(fetch(c["url"]), c["name"])
     feeds, posts, failed = cfg.get("feed", []), [], 0
@@ -516,7 +589,8 @@ def search(cfg, state, claude, interests, notify):
 
     delivered = True
     if notify and new:
-        shown = [f"{when(e)}  {e['name']} ({where(e)})\n{e.get('reason') or ''}" for e in new[:8]]
+        shown = [f"{when(e)}  {e['name']} ({where(e)})\n{e.get('reason') or ''}"
+                 + (f"\nApply by {e['apply']}" if e.get("apply") else "") for e in new[:8]]
         if len(new) > 8:
             shown.append(f"... and {len(new) - 8} more, see: events.py list")
         delivered = send(f"{len(new)} new event(s) for you", "\n".join(shown), cfg)

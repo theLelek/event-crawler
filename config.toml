@@ -12,6 +12,16 @@ desktop = true
 # Anyone who knows the topic name can read it.
 ntfy_url = ""
 
+# Luma hosts most hackathons in Europe. Each entry is one (free) search.
+[luma]
+searches = ["hackathon Linz", "hackathon Salzburg", "hackathon Vienna", "hackathon Graz", "hackathon Munich",
+            "hackathon Berlin", "hackathon Germany", "hackathon Prague", "hackathon Zurich", "hackathon Switzerland",
+            "hackathon Budapest", "hackathon Bratislava", "hackathon Ljubljana", "hackathon Milan", "Linz"]
+# Latitude and longitude of places to look for hackathons around: Linz, Vienna, Munich, Berlin, Zurich, Prague
+around = [[48.3, 14.29], [48.2, 16.37], [48.14, 11.58], [52.5, 13.4], [47.37, 8.54], [50.08, 14.43]]
+countries = ["AT", "DE", "CZ", "CH", "LI", "SK", "HU", "SI", "IT"]
+everything_in = ["Upper Austria", "Oberösterreich"]  # here every event is passed on to the AI, not only hackathons
+
 # Extra calendars. Meetup groups offer: https://www.meetup.com/<group>/events/ical/
 [[calendar]]
 name = "CCC"

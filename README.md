@@ -16,7 +16,8 @@ uv run events.py uninstall
 ## How it works
 
 1. **Feeds** (free): CCC calendar, developers.events, confs.tech, foss.events, CTFtime,
-   and for hackathons in Europe HackTrack EU and dev.events.
+   and for hackathons in Europe HackTrack EU, dev.events and Luma
+   (cities in `config.toml`). Camps and short courses that need an application: aisafety.com.
 2. **Judging** (AI): Claude compares each event with `interests.md`. Every event is judged once;
    if you edit `interests.md`, all are judged again.
 3. **Web search** (AI): Claude looks for events the feeds miss. Results with a dead link or impossible date are dropped.
