@@ -41,6 +41,23 @@ class Parse(unittest.TestCase):
             p, = ev.parse_feed(text, "s")
             self.assertEqual((p["title"], p["url"], p["date"]), ("T", "https://a", "2026-12-04"))
 
+    def test_hacktrack(self):
+        data = ('{"data":[{"name":"Hack Wien","city":"Wien","country_code":"AT","date_start":"2027-02-12T17:00:00+00:00",'
+                '"date_end":null,"topics":null,"url":"https://luma.com/x"}]}')
+        with mock.patch.object(ev, "fetch", return_value=data):
+            e, = ev.src_hacktrack({})
+        self.assertEqual((e["name"], e["start"], e["end"], e["country"], e["tags"]),
+                         ("Hack Wien", "2027-02-12", "2027-02-12", "AT", ["hackathon"]))
+
+    def test_dev_events(self):
+        block = '<script type="application/ld+json">{"name":"%s","description":"%s","startDate":"2027-06-04T00:00:00.000+00:00"}</script>'
+        page = block % ("HackXplore", "Tech hackathon in Karlsruhe, Germany") + block % ("Ad", "Masterclass Online")
+        with mock.patch.object(ev, "fetch", return_value=page):
+            e, = ev.src_dev_events({})
+        self.assertEqual((e["name"], e["city"], e["country"]), ("HackXplore", "Karlsruhe", "Germany"))
+        with mock.patch.object(ev, "fetch", return_value="<html></html>"), self.assertRaises(ValueError):
+            ev.src_dev_events({})
+
     def test_unsafe_url_and_control_chars_dropped(self):
         e = event("a\x1b[31mb", url="javascript:alert(1)")
         self.assertEqual((e["name"], e["url"]), ("a[31mb", ""))
@@ -86,7 +103,8 @@ class Runs(unittest.TestCase):
                   mock.patch.object(ev, "link_works", lambda url: "dead" not in url),
                   mock.patch.object(ev, "src_developers_events", self.good),
                   mock.patch.object(ev, "src_confs_tech", bad), mock.patch.object(ev, "src_foss_events", bad),
-                  mock.patch.object(ev, "src_ctftime", bad),
+                  mock.patch.object(ev, "src_ctftime", bad), mock.patch.object(ev, "src_hacktrack", bad),
+                  mock.patch.object(ev, "src_dev_events", bad),
                   mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
             p.start()
             self.addCleanup(p.stop)

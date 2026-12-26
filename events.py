@@ -158,6 +158,34 @@ def src_ctftime(cfg):
     return out
 
 
+def src_hacktrack(cfg):
+    """European hackathons, many of them announced only a few weeks ahead."""
+    return [make_event(e["name"], e.get("url"), e["date_start"][:10], (e.get("date_end") or e["date_start"])[:10],
+                       e.get("city"), e.get("country_code"), ["hackathon", *(e.get("topics") or [])],
+                       source="hacktrack-eu")
+            for e in json.loads(fetch("https://hacktrack-eu.vercel.app/api/hackathons?status=upcoming"))["data"]]
+
+
+def src_dev_events(cfg):
+    """dev.events describes the events on its pages in schema.org JSON-LD."""
+    page = fetch("https://dev.events/hackathons/EU")
+    blocks = [json.loads(b) for b in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S)]
+    listed = [b for b in blocks if isinstance(b, dict) and b.get("startDate")]
+    if not listed:  # the page always carries at least one promoted event
+        raise ValueError("returned no events, format may have changed")
+    out = []
+    for e in listed:
+        about = e.get("description") or ""
+        if "hackathon" not in f"{e['name']} {about}".lower():
+            continue  # promoted event
+        place = about.rpartition(" in ")[2] if " in " in about else ""
+        city, _, country = place.rpartition(", ")
+        out.append(make_event(e["name"], e.get("url"), e["startDate"][:10], (e.get("endDate") or e["startDate"])[:10],
+                              city, country, ["hackathon"], "Online" in (e.get("eventAttendanceMode") or ""),
+                              "dev.events"))
+    return out
+
+
 def parse_ics(text, source):
     text = re.sub(r"\r?\n[ \t]", "", text)  # unfold continuation lines
     out = []
@@ -365,7 +393,8 @@ def send(title, body, cfg):
 def refresh(cfg, state):
     """Fetch all feeds into state. Returns (ticket news, all sources failed)."""
     sources = {"developers.events": src_developers_events, "confs.tech": src_confs_tech,
-               "foss.events": src_foss_events, "ctftime": src_ctftime}
+               "foss.events": src_foss_events, "ctftime": src_ctftime,
+               "hacktrack-eu": src_hacktrack, "dev.events": src_dev_events}
     for c in cfg.get("calendar", []):
         sources[f"calendar {c['name']}"] = lambda cfg, c=c: parse_ics(fetch(c["url"]), c["name"])
     feeds, posts, failed = cfg.get("feed", []), [], 0
